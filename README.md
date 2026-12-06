@@ -1,4 +1,4 @@
-# 📱 Mobile Phone Price Band Prediction
+# Mobile Price Band Predictor
 
 A beginner-friendly machine learning project that predicts whether a phone is
 **budget**, **mid-range**, **upper-mid** or **flagship** from its specifications.
@@ -197,24 +197,104 @@ Then open **http://localhost:8501**.
 
 ### What the UI does
 
-- **Basics** (always visible): brand, processor brand, processor tier, RAM,
-  storage, battery, rear camera, front camera.
-- **Advanced** (toggle): 5G, operating system, screen size, resolution, refresh
-  rate, NFC, IR blaster, microSD slot, fast charging.
-- Shows the predicted band, model likelihood, the typical INR range, and a
-  probability bar for every band.
+- **Basics** (always visible): brand, processor family, processor tier, RAM,
+  storage, rear camera, front camera, 5G.
+- **Advanced** (toggle): screen size, resolution, microSD slot.
+- The **processor family** dropdown is data-driven: only families that brand
+  actually shipped appear. The two most common are shown by default; a
+  **Show rare processor families** toggle reveals the rest.
+- Shows the **price band**, a prominent **rupee band** with its point estimate
+  and change from the brand median, the model likelihood, and a probability bar
+  for every band.
+- A **processor compatibility** expander lists every family for the selected
+  brand, with training-phone counts and example phones and chips.
+- An **impact table** changes one spec at a time and shows how many rupees it
+  moves the estimate. For the default Samsung it reads: storage ₹24,000,
+  processor tier ₹17,500, front camera ₹16,500, RAM ₹13,500, resolution
+  ₹11,000, 5G ₹6,500.
 - An expander reveals the exact 56-value feature row sent to the model.
 
-### Brand presets
+### Why the price band moves now
+
+The Decision Tree answers "which band?". A separate **log-price regression**
+answers "roughly how much?". The estimate starts from the median price of
+training phones in the same tree leaf and band, then applies the regression's
+relative change. Storage, RAM, cameras, screen size, resolution and 5G all move
+it.
+
+The card is the main output: a low–high band with the point estimate inside it.
+The band is the middle 50% of similar training phones, centred on the
+spec-adjusted point, with a floor of 15% of the point so cheaper phones do not
+collapse back to a single number.
+
+Examples, shown as **band (point)**:
+
+| Change | Apple | Samsung |
+|---|---|---|
+| Default profile | ₹58,500–₹79,500 (₹69,000) | ₹17,500–₹23,500 (₹20,500) |
+| Storage 128 GB | ₹51,500–₹72,500 (₹62,000) | — |
+| Storage 512 GB | ₹72,500–₹98,000 (₹85,500) | ₹24,000–₹32,500 (₹28,000) |
+| Rear camera to max allowed | ₹60,000–₹81,500 (₹70,500; 48 MP) | ₹19,000–₹26,000 (₹22,500; 200 MP) |
+| RAM to max allowed | ₹62,500–₹84,500 (₹73,500; 8 GB) | ₹20,000–₹27,000 (₹23,500; 12 GB) |
+
+The regression uses **positive coefficients**, so more storage, RAM or camera
+megapixels cannot lower the estimate. The band can stay in the same category
+while its rupees move: a 512 GB Samsung is still upper-mid, but it costs more
+than a 128 GB one. That is the intended behaviour.
+
+### Why the band is not the full class range
+
+Showing each band's full min–max made "flagship" read ₹28,499–₹1,99,900,
+because one 1 TB iPhone stretches the top. The bundle stores the **middle 50%**
+of prices for each band and for each tree leaf (`class_price_stats`,
+`leaf_price_stats`). The app takes the width of their overlap and centres it on
+the current estimate, so the band stays crisp and travels with the specs.
+
+### Why the likelihood is no longer 100%
+
+A pruned tree can still end in a pure leaf. The app smooths the leaf's class
+counts with a small Laplace prior (`alpha=0.5`), so a leaf with only flagship
+phones reports about **97%**, not 100%. This is a presentation choice, not a
+calibrated probability, and the app says so.
+
+### Why some fields were removed
+
+The sidebar only shows controls that change either the band or the price
+estimate for a meaningful number of brands:
+
+- **Removed:** OS (implied by the brand), refresh rate, NFC, IR blaster, fast
+  charging, and battery capacity. Battery is the surprise: in this dataset
+  bigger batteries are more common on cheaper phones and do not raise the price
+  estimate once the other specs are known.
+- **Kept:** storage and rear camera are back because the price model responds
+  to them even when the tree's band does not.
+
+Every hidden field is filled from the brand's median profile.
+
+### Brand presets and valid options
 
 Selecting a brand loads that brand's **median profile** from the training data
-(`brand_profiles` in the model bundle). Apple loads iOS, an Apple chip, a
-~3,300 mAh battery, a 12 MP camera and no microSD slot; a budget brand loads a
-smaller screen and cheaper cameras. Every spec remains editable afterwards.
+(`brand_profiles`). It also restricts every dropdown to values the brand
+actually shipped (`brand_choices`):
+
+- **Apple:** only Apple chips and tiers 3–4 (23 training phones).
+- **Samsung:** Exynos (46) and Snapdragon (32) by default. Dimensity (14),
+  Helio (13) and Unisoc (2) also exist in the data; they appear only when
+  **Show rare processor families** is on.
+- **Google:** Tensor (6) and Snapdragon (1).
+- **BlackBerry:** Snapdragon and tier 2 (its real Key2-style profile).
+- The processor **tier** list follows the chosen family. Samsung Snapdragon
+  offers tiers 2–4, while Exynos offers 1–4.
+- Storage, RAM, cameras, screen size, resolution, 5G and microSD come from the
+  same observed sets.
+
+This is why an Apple phone with a Snapdragon is no longer possible: the option
+does not exist. The processor-compatibility expander shows exactly which
+families were scanned for the selected brand. Rare brands with fewer than five
+training phones show a warning that their preset is only a rough guide.
 
 Names are displayed professionally (`samsung` → Samsung, `iqoo` → iQOO,
-`snapdragon` → Snapdragon, `tensor` → Google Tensor). Brands with fewer than
-five training phones show a warning that their preset is only a rough guide.
+`snapdragon` → Snapdragon, `tensor` → Google Tensor).
 
 ---
 
@@ -230,11 +310,18 @@ The model was not broken: all 31 Apple phones in the dataset are correctly
 classified as flagship. The **inputs** were impossible.
 
 The fix was not a new model. It was making the app load a **realistic profile
-per brand** before the user starts tweaking. Choosing Apple now gives
+per brand** before the user starts tweaking, and then **restricting every
+option to specs that brand actually shipped**. Choosing Apple now gives
 **Flagship**, Samsung gives **Upper-mid**, and Itel gives **Budget**.
 
+The same data check answers the "Apple with a Snapdragon?" question: Apple has
+only ever shipped Apple chips in this dataset, so the processor dropdown has
+exactly one option. BlackBerry, by contrast, really did ship Snapdragon, so
+that combination remains allowed. The app follows the data, not intuition.
+
 **Lesson:** a model's behaviour in production depends as much on the inputs
-your UI constructs as on the algorithm itself.
+your UI constructs as on the algorithm itself. If the UI can build an
+impossible phone, the model will confidently price an impossible phone.
 
 ---
 
@@ -247,12 +334,20 @@ your UI constructs as on the algorithm itself.
 - **Relative labels.** "Flagship" is the top 25% of this dataset, not a global
   standard. A ₹28,499 phone can be "flagship" here.
 - **~1 in 4 test phones are wrong.** Mid-range and upper-mid are confused most.
-- **Probabilities are not calibrated.** The displayed likelihood is the share
-  of training phones in the final leaf, not a real-world probability. A pure
-  leaf reports 100%.
-- **Some specs barely matter.** In this dataset, storage, battery and rear
-  camera add little once RAM is known; 5G, resolution and microSD move the band
-  more. The app says this openly.
+- **Likelihood is smoothed, not calibrated.** The displayed value is a
+  Laplace-smoothed share of the training phones in the final leaf
+  (`alpha=0.5`), so a pure leaf reports about 97%, not 100%. It is still not a
+  real-world probability.
+- **The price estimate is a companion model.** It is a positive linear
+  regression on log-price, anchored to the tree leaf's median. It has a test
+  MAE of about **₹4,700** and a MAPE of **16.4%**; it is not a quote.
+- **Some specs affect the band, others only the price.** Storage almost never
+  moves the band, but it moves the price by up to tens of thousands of rupees.
+  Rear camera is similar. Battery is hidden because it does not raise the price
+  after the other specs are known.
+- **Options are restricted to observed combinations.** This prevents impossible
+  phones, but it also means rare brands have very few choices. For a brand with
+  one training phone, every control is fixed.
 - **Brand presets are a UI convenience**, not a rule the model learned.
 - **Correlation is not causation.** Feature importance describes the tree, not
   the economy.
@@ -277,16 +372,22 @@ mobile-price-prediction/
 │   ├── 06_confusion_matrix_baseline.png
 │   ├── 07_depth_curve.png
 │   ├── 08_feature_importances.png
-│   └── 09_tree_depth3.png
+│   ├── 09_tree_depth3.png
+│   └── screenshots/          # report-ready screenshots
 ├── models/
-│   └── model.joblib          # tree + feature order + profiles + metrics
+│   └── model.joblib          # tree + feature order + profiles + price stats + metrics
 ├── notebooks/
 │   └── analysis.ipynb        # 15-step walkthrough
 ├── src/
 │   └── train.py              # reproducible training pipeline
 ├── requirements.txt
+├── REPORT.md                 # screenshot pack, tool versions, dataset facts
 └── README.md
 ```
+
+For a submission-ready summary — four captioned screenshots, installed
+tool versions, dataset source, and the architecture diagram — see
+[`REPORT.md`](REPORT.md).
 
 ---
 
@@ -322,9 +423,16 @@ Expected tail of the output:
 Train accuracy: 0.8824
 Test accuracy : 0.7619
 Tree leaves   : 77 (depth 10)
+Price estimate: MAE Rs 4,696 | MAPE 16.4% | R2 0.904
 Saved model bundle to .../models/model.joblib
 Features: 56
+Brand choices: 26 brands
 ```
+
+If the app is already running, stop and restart it after retraining. The app
+keys its bundle cache on the model file's modification time, so a retrain
+invalidates it automatically; a stale bundle is rejected with an error rather
+than silently falling back to every processor.
 
 ### Run the app
 
@@ -385,12 +493,19 @@ Built with `pandas`, `numpy`, `scikit-learn`, `matplotlib`, `seaborn`,
    score.
 6. **A model can be right on real data and wrong on impossible inputs.**
    Validate what the UI sends.
-7. **Not every slider is equal.** Sensitivity checks showed storage, battery
-   and rear camera are weak signals here. Saying so is better than pretending.
+7. **Not every slider moves the band.** A sensitivity test over all 26 brand
+   profiles showed storage, rear camera, OS, refresh rate, NFC and IR flip the
+   band for at most 3 profiles. Storage and rear camera still stay visible
+   because the price model responds to them; the rest are filled from the brand
+   profile rather than offered as dead controls.
 8. **Class labels are choices.** Quartiles are balanced and convenient, but
    they are relative to the dataset, not universal.
 9. **Interpretability has limits.** Feature importance is not causation.
 10. **Ship the caveats.** A confidence score is not a calibrated probability.
+11. **Cached models go stale.** A `@st.cache_resource` keyed only on the model
+    path kept serving the old bundle after retraining. It looked like a logic
+    bug — Snapdragon for Apple, a frozen price — but it was a cache miss. Key
+    the cache on the file's modification time, or reject old bundles loudly.
 
 ---
 

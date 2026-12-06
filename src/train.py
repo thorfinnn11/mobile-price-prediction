@@ -14,7 +14,13 @@ import joblib
 import numpy as np
 import pandas as pd
 import sklearn
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    mean_absolute_error,
+    r2_score,
+)
 from sklearn.model_selection import train_test_split
 from sklearn.tree import DecisionTreeClassifier
 
@@ -245,13 +251,16 @@ def engineer_features(df):
     return out
 
 
-def build_brand_profiles(train_frame):
+def build_brand_profiles(train_frame, train_prices=None):
     """Median specifications for each brand (training rows only).
 
     These power the app's brand presets. Without them, picking "Apple" while
     leaving a 5000 mAh / 64 MP / microSD set of sliders produces a phone that
     does not exist, and the model sensibly calls it upper-mid. Using each
     brand's own median profile keeps the starting point realistic.
+
+    The median of width and height separately can produce a resolution that
+    no phone shipped, so the most common real pair is stored instead.
     """
     binary = {
         "has_5g",
@@ -275,13 +284,196 @@ def build_brand_profiles(train_frame):
         title_tier = profile.get("processor_tier", 0.0)
         profile["processor_tier"] = float(min(4, max(1, round(title_tier)))) if title_tier else 1.0
 
+        # A real resolution pair, not the median of two separate columns.
+        pair = group[["screen_width_px", "screen_height_px"]].value_counts().idxmax()
+        profile["screen_width_px"] = float(pair[0])
+        profile["screen_height_px"] = float(pair[1])
+        profile["screen_pixels_mp"] = round(pair[0] * pair[1] / 1_000_000, 2)
+
         # An unavailable fast charger really is 0 W.
         if profile["fast_charging_available"] < 0.5:
             profile["fast_charging"] = 0.0
 
+        if train_prices is not None:
+            profile["median_price"] = float(train_prices.loc[group.index].median())
+        else:
+            profile["median_price"] = 0.0
+
         profile["n"] = int(len(group))
         profiles[str(brand)] = profile
     return profiles
+
+
+def build_brand_choices(train_frame, processor_names=None, model_names=None):
+    """Specs and processor families each brand actually shipped in training.
+
+    The app uses these as dropdown options, so it cannot build an Apple phone
+    with a Snapdragon chip or a 5000 mAh battery unless that combination really
+    exists in the data. Processor families are ranked by how many training
+    phones used them; the app shows the two most common by default and can
+    reveal the full list.
+    """
+    choices = {}
+    for brand, group in train_frame.groupby("brand_name"):
+        pairs = (
+            group[["screen_width_px", "screen_height_px"]]
+            .drop_duplicates()
+            .sort_values(["screen_width_px", "screen_height_px"])
+            .values.tolist()
+        )
+        tiers = [
+            int(value)
+            for value in sorted(group["processor_tier"].dropna().unique())
+            if int(value) >= 1
+        ]
+
+        processor_brand_series = group["processor_brand"].astype(str)
+        counts = processor_brand_series.value_counts()
+        all_processors = [
+            str(value) for value in counts.index if str(value).strip()
+        ]
+        common_processors = all_processors[:2]
+
+        tier_by_processor = {}
+        for processor, sub_group in group.groupby(processor_brand_series):
+            processor_tiers = [
+                int(value)
+                for value in sorted(sub_group["processor_tier"].dropna().unique())
+                if int(value) >= 1
+            ]
+            tier_by_processor[str(processor)] = processor_tiers or [1, 2, 3, 4]
+
+        examples = {}
+        if processor_names is not None:
+            names = processor_names.reindex(group.index)
+            for processor in all_processors:
+                mask = processor_brand_series == processor
+                top_names = (
+                    names[mask]
+                    .dropna()
+                    .astype(str)
+                    .value_counts()
+                    .head(3)
+                    .index.tolist()
+                )
+                examples[processor] = [
+                    re.sub(r"\s+", " ", name).strip() for name in top_names
+                ]
+
+        model_examples = {}
+        if model_names is not None:
+            models = model_names.reindex(group.index)
+            for processor in all_processors:
+                mask = processor_brand_series == processor
+                top_models = (
+                    models[mask]
+                    .dropna()
+                    .astype(str)
+                    .value_counts()
+                    .head(3)
+                    .index.tolist()
+                )
+                model_examples[processor] = [
+                    re.sub(r"\s+", " ", name).strip() for name in top_models
+                ]
+
+        choices[str(brand)] = {
+            "processor_brand": common_processors,
+            "processor_brand_all": all_processors,
+            "processor_brand_counts": {
+                processor: int(counts[processor]) for processor in all_processors
+            },
+            "processor_tier_by_brand": tier_by_processor,
+            "processor_examples": examples,
+            "model_examples": model_examples,
+            "processor_tier": tiers or [1, 2, 3, 4],
+            "ram_capacity": sorted(float(v) for v in group["ram_capacity"].unique()),
+            "internal_memory": sorted(float(v) for v in group["internal_memory"].unique()),
+            "primary_camera_rear": sorted(
+                float(v) for v in group["primary_camera_rear"].unique()
+            ),
+            "primary_camera_front": sorted(
+                float(v) for v in group["primary_camera_front"].unique()
+            ),
+            "battery_capacity": sorted(
+                float(v) for v in group["battery_capacity"].unique()
+            ),
+            "screen_size": sorted(float(v) for v in group["screen_size"].unique()),
+            "has_5g": [int(v) for v in sorted(group["has_5g"].unique())],
+            "extended_memory_available": [
+                int(v) for v in sorted(group["extended_memory_available"].unique())
+            ],
+            "resolutions": [[int(w), int(h)] for w, h in pairs],
+        }
+    return choices
+
+
+def build_leaf_class_counts(model, X_train, y_train, labels):
+    """Class counts per leaf, used for honest Laplace-smoothed confidence."""
+    leaf_ids = model.apply(X_train)
+    labels_array = np.asarray(y_train)
+    counts = {}
+    for leaf in np.unique(leaf_ids):
+        mask = leaf_ids == leaf
+        counts[int(leaf)] = {
+            "n": int(mask.sum()),
+            "counts": {
+                band: int((labels_array[mask] == band).sum()) for band in labels
+            },
+        }
+    return counts
+
+
+def summarise_prices(values):
+    """Return count and quartiles for a set of prices, or None if empty."""
+    values = np.asarray(values, dtype=float)
+    if len(values) == 0:
+        return None
+    return {
+        "n": int(len(values)),
+        "p25": float(np.percentile(values, 25)),
+        "p50": float(np.median(values)),
+        "p75": float(np.percentile(values, 75)),
+    }
+
+
+def build_price_stats(model, X_train, y_train, train_prices, labels):
+    """Price ranges for the app, kept short and phone-specific.
+
+    Two levels are stored:
+    - class stats: middle 50% of every training phone in that band;
+    - leaf stats: middle 50% of training phones that reach the *same leaf*
+      and share the predicted band.
+    The app intersects them, so one ₹2 lakh phone can no longer stretch the
+    flagship bracket from ₹28k to ₹2L.
+    """
+    leaf_ids = model.apply(X_train)
+    labels_array = np.asarray(y_train)
+    prices_array = np.asarray(train_prices, dtype=float)
+
+    class_stats = {
+        band: summarise_prices(prices_array[labels_array == band])
+        for band in labels
+    }
+
+    leaf_stats = {}
+    for leaf in np.unique(leaf_ids):
+        mask = leaf_ids == leaf
+        overall = summarise_prices(prices_array[mask]) or {}
+        by_class = {}
+        for band in labels:
+            subset = prices_array[mask & (labels_array == band)]
+            if len(subset) >= 3:
+                by_class[band] = summarise_prices(subset)
+        leaf_stats[int(leaf)] = {
+            "n": int(mask.sum()),
+            "p25": overall.get("p25"),
+            "p50": overall.get("p50"),
+            "p75": overall.get("p75"),
+            "by_class": by_class,
+        }
+
+    return class_stats, leaf_stats
 
 
 def encode_train_test(X_train_raw, X_test_raw):
@@ -338,6 +530,29 @@ def main():
     print(f"Train accuracy: {train_accuracy:.4f}")
     print(f"Test accuracy : {test_accuracy:.4f}")
     print(f"Tree leaves   : {model.get_n_leaves()} (depth {model.get_depth()})")
+
+    train_prices = clean.loc[X_train_raw.index, "price"]
+    test_prices = clean.loc[X_test_raw.index, "price"]
+
+    # Companion price estimator. The tree answers "which band?"; this answers
+    # "roughly how much?" with a continuous, monotonic estimate. Positive
+    # coefficients stop a bigger battery or more storage from lowering the
+    # price, which looked broken in the app even when the data said otherwise.
+    price_model = LinearRegression(positive=True)
+    price_model.fit(X_train, np.log1p(train_prices))
+    price_predictions = np.expm1(price_model.predict(X_test))
+    price_mae = float(mean_absolute_error(test_prices, price_predictions))
+    price_mape = float(
+        np.mean(np.abs((test_prices - price_predictions) / test_prices)) * 100
+    )
+    price_r2 = float(r2_score(test_prices, price_predictions))
+    residual_log = np.log1p(train_prices) - price_model.predict(X_train)
+    price_sigma = float(np.std(residual_log, ddof=1))
+    print(
+        f"Price estimate: MAE Rs {price_mae:,.0f} | "
+        f"MAPE {price_mape:.1f}% | R2 {price_r2:.3f}"
+    )
+
     print("\nClassification report (test set):")
     print(classification_report(
         y_test, model.predict(X_test), labels=LABELS, digits=3, zero_division=0
@@ -346,15 +561,38 @@ def main():
     # Defaults for the app's "leave this field alone" values.
     numeric_defaults = X_train[FINAL_NUMERIC_FEATURES].median().to_dict()
 
-    # Realistic per-brand starting points for the demo app.
-    brand_profiles = build_brand_profiles(X_train_raw)
+    # Realistic per-brand starting points and the specs each brand shipped.
+    brand_profiles = build_brand_profiles(X_train_raw, train_prices)
+    train_processor_names = clean.loc[X_train_raw.index, "processor_name"]
+    train_model_names = clean.loc[X_train_raw.index, "model"]
+    brand_choices = build_brand_choices(
+        X_train_raw, train_processor_names, train_model_names
+    )
+
+    # Short, phone-specific price brackets for the app.
+    class_price_stats, leaf_price_stats = build_price_stats(
+        model, X_train, y_train, train_prices, LABELS
+    )
+    leaf_class_counts = build_leaf_class_counts(model, X_train, y_train, LABELS)
 
     bundle = {
+        "bundle_version": 3,
+        "built_at": pd.Timestamp.now().isoformat(timespec="seconds"),
         "model": model,
+        "price_model": price_model,
+        "price_metrics": {
+            "mae": price_mae,
+            "mape": price_mape,
+            "r2": price_r2,
+            "residual_sigma": price_sigma,
+        },
         "feature_columns": list(X_train.columns),
         "class_labels": list(model.classes_),
         "category_order": LABELS,
         "price_ranges": price_ranges,
+        "class_price_stats": class_price_stats,
+        "leaf_price_stats": leaf_price_stats,
+        "leaf_class_counts": leaf_class_counts,
         "price_quantiles": {
             str(q): float(v)
             for q, v in clean["price"].quantile([0, 0.25, 0.5, 0.75, 1]).items()
@@ -364,6 +602,7 @@ def main():
         "categorical_features": CATEGORICAL_FEATURES,
         "brand_values": sorted(clean["brand_name"].unique().tolist()),
         "brand_profiles": brand_profiles,
+        "brand_choices": brand_choices,
         "processor_brand_values": sorted(clean["processor_brand"].unique().tolist()),
         "os_values": sorted(clean["os"].unique().tolist()),
         "metrics": {
@@ -383,6 +622,7 @@ def main():
     joblib.dump(bundle, MODEL_PATH)
     print(f"\nSaved model bundle to {MODEL_PATH}")
     print(f"Features: {len(bundle['feature_columns'])}")
+    print(f"Brand choices: {len(brand_choices)} brands")
     print("Price ranges:", price_ranges)
 
 
